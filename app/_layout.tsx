@@ -20,6 +20,13 @@ export default function RootLayout() {
                         headerShadowVisible: false,
                     }}
                 >
+                    <Stack.Screen
+                        name="index"
+                        options={{
+                            headerShown: false,
+                            href: null
+                        }}
+                    />
                     <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
                     <Stack.Screen
                         name="player"

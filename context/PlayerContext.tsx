@@ -1,5 +1,12 @@
-import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
-import { Audio } from 'expo-av';
+import React, { createContext, useContext, useState, useEffect } from 'react';
+import TrackPlayer, {
+    State,
+    Event,
+    useTrackPlayerEvents,
+    useProgress,
+    RepeatMode,
+    Capability
+} from 'react-native-track-player';
 import { Song } from '@/types/music';
 import { getAudioStreamUrl, isAudioUrlExpired, AudioStreamInfo } from '@/services/youtube/audio';
 
@@ -26,157 +33,141 @@ const PlayerContext = createContext<PlayerContextType | undefined>(undefined);
 export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const [currentSong, setCurrentSong] = useState<Song | null>(null);
     const [isPlaying, setIsPlaying] = useState(false);
-    const [progress, setProgress] = useState(0);
-    const [duration, setDuration] = useState(0);
     const [queue, setQueueState] = useState<Song[]>([]);
     const [currentIndex, setCurrentIndex] = useState(0);
-    const [audioStreamInfo, setAudioStreamInfo] = useState<AudioStreamInfo | null>(null);
+    const [isPlayerReady, setIsPlayerReady] = useState(false);
 
-    const soundRef = useRef<Audio.Sound | null>(null);
-    const progressInterval = useRef<NodeJS.Timeout | null>(null);
+    // Use RNTP's built-in progress hook
+    const { position, duration } = useProgress();
 
-    // Configure audio mode
+    // Setup player on mount
     useEffect(() => {
-        configureAudio();
+        setupPlayer();
         return () => {
-            if (soundRef.current) {
-                soundRef.current.unloadAsync();
-            }
-            if (progressInterval.current) {
-                clearInterval(progressInterval.current);
-            }
+            TrackPlayer.reset();
         };
     }, []);
 
-    const configureAudio = async () => {
+    const setupPlayer = async () => {
         try {
-            await Audio.setAudioModeAsync({
-                playsInSilentModeIOS: true,
-                staysActiveInBackground: true,
-                shouldDuckAndroid: true,
+            await TrackPlayer.setupPlayer();
+
+            await TrackPlayer.updateOptions({
+                capabilities: [
+                    Capability.Play,
+                    Capability.Pause,
+                    Capability.SkipToNext,
+                    Capability.SkipToPrevious,
+                    Capability.SeekTo,
+                ],
+                compactCapabilities: [
+                    Capability.Play,
+                    Capability.Pause,
+                    Capability.SkipToNext,
+                ],
+                notificationCapabilities: [
+                    Capability.Play,
+                    Capability.Pause,
+                    Capability.SkipToNext,
+                    Capability.SkipToPrevious,
+                ],
             });
+
+            setIsPlayerReady(true);
+            console.log('[Player] Setup complete');
         } catch (error) {
-            console.error('Failed to configure audio:', error);
+            console.error('[Player] Setup failed:', error);
         }
     };
 
-    const loadAndPlaySong = async (song: Song) => {
-        try {
-            if (!song) {
-                console.error('loadAndPlaySong called with null/undefined song');
-                return;
-            }
-            // Unload previous sound
-            if (soundRef.current) {
-                await soundRef.current.unloadAsync();
-                soundRef.current = null;
-            }
+    // Listen to playback state changes
+    useTrackPlayerEvents([Event.PlaybackState], async (event) => {
+        const state = await TrackPlayer.getState();
+        setIsPlaying(state === State.Playing);
+    });
 
-            // Check if we need to refresh the audio URL
-            // Use a local variable for stream info to avoid reading stale state
-            let streamInfo = audioStreamInfo;
-            if (!streamInfo || isAudioUrlExpired(streamInfo.expiresAt)) {
-                streamInfo = await getAudioStreamUrl(song.videoId);
-                if (!streamInfo) {
-                    console.error('Failed to get audio stream URL for videoId:', song.videoId);
-                    return;
-                }
-                // persist for future checks
-                setAudioStreamInfo(streamInfo);
-            }
-
-            // Ensure we have a valid URL
-            if (!streamInfo || !streamInfo.url) {
-                console.error('Audio stream info missing URL:', streamInfo);
-                return;
-            }
-
-            // Create and load new sound using the resolved streamInfo
-            const { sound } = await Audio.Sound.createAsync(
-                { uri: streamInfo.url },
-                { shouldPlay: true },
-                onPlaybackStatusUpdate
-            );
-
-            soundRef.current = sound;
-            setCurrentSong(song);
-            setIsPlaying(true);
-
-            // Start progress tracking
-            startProgressTracking();
-        } catch (error) {
-            console.error('Failed to load and play song:', error);
-            setIsPlaying(false);
-        }
-    };
-
-    const onPlaybackStatusUpdate = (status: any) => {
-        if (status.isLoaded) {
-            setDuration(status.durationMillis || 0);
-            setProgress(status.positionMillis || 0);
-            setIsPlaying(status.isPlaying);
-
-            // Handle playback completion
-            if (status.didJustFinish) {
-                skipNext();
-            }
-        }
-    };
-
-    const startProgressTracking = () => {
-        if (progressInterval.current) {
-            clearInterval(progressInterval.current);
-        }
-
-        progressInterval.current = setInterval(async () => {
-            if (soundRef.current) {
-                const status = await soundRef.current.getStatusAsync();
-                if (status.isLoaded) {
-                    setProgress(status.positionMillis);
+    // Listen to track changes
+    useTrackPlayerEvents([Event.PlaybackTrackChanged], async (event) => {
+        if (event.nextTrack !== undefined && event.nextTrack !== null) {
+            const track = await TrackPlayer.getTrack(event.nextTrack);
+            if (track) {
+                // Find the song in our queue
+                const song = queue.find(s => s.videoId === track.id);
+                if (song) {
+                    setCurrentSong(song);
+                    setCurrentIndex(event.nextTrack);
                 }
             }
-        }, 1000);
-    };
+        }
+    });
 
     const playSong = async (song: Song) => {
-        await loadAndPlaySong(song);
+        if (!isPlayerReady) {
+            console.warn('[Player] Player not ready yet');
+            return;
+        }
+
+        try {
+            console.log('[Player] Playing song:', song.title);
+
+            // Get audio stream URL
+            const streamInfo = await getAudioStreamUrl(song.videoId);
+            if (!streamInfo || !streamInfo.url) {
+                console.error('[Player] Failed to get audio URL');
+                return;
+            }
+
+            // Reset player and add new track
+            await TrackPlayer.reset();
+
+            await TrackPlayer.add({
+                id: song.videoId,
+                url: streamInfo.url,
+                title: song.title,
+                artist: song.artist || 'Unknown Artist',
+                artwork: song.thumbnail?.replace('w60-h60', 'w500-h500'),
+                duration: song.duration || 0,
+            });
+
+            await TrackPlayer.play();
+
+            setCurrentSong(song);
+            setQueueState([song]);
+            setCurrentIndex(0);
+            setIsPlaying(true);
+        } catch (error) {
+            console.error('[Player] Failed to play song:', error);
+        }
     };
 
     const pause = async () => {
-        if (soundRef.current) {
-            await soundRef.current.pauseAsync();
-            setIsPlaying(false);
-        }
+        await TrackPlayer.pause();
+        setIsPlaying(false);
     };
 
     const resume = async () => {
-        if (soundRef.current) {
-            await soundRef.current.playAsync();
-            setIsPlaying(true);
-        }
+        await TrackPlayer.play();
+        setIsPlaying(true);
     };
 
     const skipNext = async () => {
-        if (currentIndex < queue.length - 1) {
-            const nextIndex = currentIndex + 1;
-            setCurrentIndex(nextIndex);
-            await loadAndPlaySong(queue[nextIndex]);
+        try {
+            await TrackPlayer.skipToNext();
+        } catch (error) {
+            console.log('[Player] No next track');
         }
     };
 
     const skipPrevious = async () => {
-        if (currentIndex > 0) {
-            const prevIndex = currentIndex - 1;
-            setCurrentIndex(prevIndex);
-            await loadAndPlaySong(queue[prevIndex]);
+        try {
+            await TrackPlayer.skipToPrevious();
+        } catch (error) {
+            console.log('[Player] No previous track');
         }
     };
 
-    const seek = async (position: number) => {
-        if (soundRef.current) {
-            await soundRef.current.setPositionAsync(position);
-            setProgress(position);
-        }
+    const seek = async (positionInSeconds: number) => {
+        await TrackPlayer.seekTo(positionInSeconds);
     };
 
     const addToQueue = (song: Song) => {
@@ -184,22 +175,52 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     };
 
     const clearQueue = () => {
+        TrackPlayer.reset();
         setQueueState([]);
         setCurrentIndex(0);
+        setCurrentSong(null);
     };
 
-    const setQueue = (songs: Song[], startIndex: number = 0) => {
-        setQueueState(songs);
-        setCurrentIndex(startIndex);
-        if (songs.length > 0) {
-            loadAndPlaySong(songs[startIndex]);
+    const setQueue = async (songs: Song[], startIndex: number = 0) => {
+        if (!isPlayerReady || songs.length === 0) return;
+
+        try {
+            await TrackPlayer.reset();
+
+            // Get audio URLs for all songs
+            const tracksPromises = songs.map(async (song) => {
+                const streamInfo = await getAudioStreamUrl(song.videoId);
+                return {
+                    id: song.videoId,
+                    url: streamInfo?.url || '',
+                    title: song.title,
+                    artist: song.artist || 'Unknown Artist',
+                    artwork: song.thumbnail?.replace('w60-h60', 'w500-h500'),
+                    duration: song.duration || 0,
+                };
+            });
+
+            const tracks = await Promise.all(tracksPromises);
+            const validTracks = tracks.filter(t => t.url);
+
+            if (validTracks.length > 0) {
+                await TrackPlayer.add(validTracks);
+                await TrackPlayer.skip(startIndex);
+                await TrackPlayer.play();
+
+                setQueueState(songs);
+                setCurrentIndex(startIndex);
+                setCurrentSong(songs[startIndex]);
+            }
+        } catch (error) {
+            console.error('[Player] Failed to set queue:', error);
         }
     };
 
     const value: PlayerContextType = {
         currentSong,
         isPlaying,
-        progress,
+        progress: position,
         duration,
         queue,
         currentIndex,

@@ -1,5 +1,5 @@
 const express = require('express');
-const ytdl = require('ytdl-core');
+const ytdl = require('@distube/ytdl-core');
 const cors = require('cors');
 
 const app = express();
@@ -7,34 +7,80 @@ const PORT = process.env.PORT || 4000;
 
 app.use(cors());
 
+// Health check endpoint
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: Date.now() });
+});
+
 app.get('/api/audio/:videoId', async (req, res) => {
   const { videoId } = req.params;
   if (!videoId) return res.status(400).json({ error: 'Missing videoId' });
 
   try {
-    const info = await ytdl.getInfo(videoId);
+    console.log(`[Audio API] Fetching audio for video: ${videoId}`);
+
+    // Get video info with options to bypass YouTube restrictions
+    const info = await ytdl.getInfo(videoId, {
+      requestOptions: {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9',
+        }
+      }
+    });
+
+    // Filter for audio-only formats
     const audioFormats = ytdl.filterFormats(info.formats, 'audioonly');
+
     if (!audioFormats || audioFormats.length === 0) {
+      console.error(`[Audio API] No audio formats available for ${videoId}`);
       return res.status(404).json({ error: 'No audio formats available' });
     }
 
-    // Choose a high quality audio format (first available)
-    const bestAudio = audioFormats[0];
+    // Sort by audio quality (bitrate) and get the best one
+    const bestAudio = audioFormats.sort((a, b) => {
+      const aBitrate = a.audioBitrate || 0;
+      const bBitrate = b.audioBitrate || 0;
+      return bBitrate - aBitrate;
+    })[0];
+
+    if (!bestAudio.url) {
+      console.error(`[Audio API] No URL found for best audio format`);
+      return res.status(500).json({ error: 'No playable URL found' });
+    }
+
+    console.log(`[Audio API] Successfully extracted audio URL for ${videoId}`);
+    console.log(`[Audio API] Quality: ${bestAudio.audioBitrate}kbps, Format: ${bestAudio.mimeType}`);
 
     // Respond with the direct URL and an expiration timestamp (6 hours)
     const response = {
       url: bestAudio.url,
       expiresAt: Date.now() + 6 * 60 * 60 * 1000,
       mimeType: bestAudio.mimeType || null,
+      quality: bestAudio.audioBitrate || null,
     };
 
     res.json(response);
   } catch (err) {
-    console.error('Error fetching audio for', videoId, err && err.message ? err.message : err);
-    res.status(500).json({ error: 'Failed to retrieve audio' });
+    console.error('[Audio API] Error fetching audio for', videoId);
+    console.error('[Audio API] Error details:', err.message);
+
+    // Provide more specific error messages
+    if (err.message.includes('410')) {
+      return res.status(410).json({
+        error: 'Video unavailable or blocked by YouTube',
+        details: 'YouTube may be blocking requests. Try updating ytdl-core or use a different video.'
+      });
+    }
+
+    res.status(500).json({
+      error: 'Failed to retrieve audio',
+      details: err.message
+    });
   }
 });
 
 app.listen(PORT, () => {
   console.log(`VanillaPlay audio server listening on http://localhost:${PORT}`);
+  console.log(`Health check: http://localhost:${PORT}/health`);
 });
