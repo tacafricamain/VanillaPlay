@@ -1,15 +1,62 @@
 const express = require('express');
 const ytdl = require('@distube/ytdl-core');
 const cors = require('cors');
+const YTMusic = require('ytmusic-api');
 
 const app = express();
 const PORT = process.env.PORT || 4000;
 
 app.use(cors());
 
+// Initialize YouTube Music API
+let ytmusic = null;
+async function initYTMusic() {
+  if (!ytmusic) {
+    ytmusic = new YTMusic();
+    await ytmusic.initialize();
+    console.log('[YTMusic] API initialized');
+  }
+  return ytmusic;
+}
+
 // Health check endpoint
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', timestamp: Date.now() });
+});
+
+// YouTube Music search endpoint
+app.get('/api/search', async (req, res) => {
+  const { q } = req.query;
+
+  if (!q) {
+    return res.status(400).json({ error: 'Missing search query parameter "q"' });
+  }
+
+  try {
+    console.log(`[YTMusic] Searching for: ${q}`);
+
+    const api = await initYTMusic();
+    const results = await api.search(q, 'song');
+
+    // Format results to match our Song type
+    const songs = results.map(item => ({
+      videoId: item.videoId || item.id,
+      title: item.name || item.title,
+      artist: item.artist?.name || item.artists?.[0]?.name || 'Unknown Artist',
+      thumbnail: item.thumbnails?.[0]?.url || item.thumbnails?.[item.thumbnails?.length - 1]?.url || '',
+      duration: item.duration || 0,
+    }));
+
+    console.log(`[YTMusic] Found ${songs.length} results for "${q}"`);
+    res.json({ songs });
+
+  } catch (error) {
+    console.error('[YTMusic] Search error:', error.message);
+    res.status(500).json({
+      error: 'Search failed',
+      details: error.message
+    });
+  }
 });
 
 app.get('/api/audio/:videoId', async (req, res) => {
@@ -80,7 +127,8 @@ app.get('/api/audio/:videoId', async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`VanillaPlay audio server listening on http://localhost:${PORT}`);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`VanillaPlay audio server listening on http://0.0.0.0:${PORT}`);
   console.log(`Health check: http://localhost:${PORT}/health`);
+  console.log(`Access from network: http://192.168.1.9:${PORT}/health`);
 });
